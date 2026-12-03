@@ -7,6 +7,9 @@
 #include <config.h>
 #include <gui/smgui.h>
 #include <rtl-sdr.h>
+#include <signal_path/source_gain_interface.h>
+#include <cstdlib>
+#include <cmath>
 
 #ifdef __ANDROID__
 #include <android_backend.h>
@@ -93,10 +96,12 @@ public:
         selectByName(selectedDevName);
 
         sigpath::sourceManager.registerSource("RTL-SDR", &handler);
+        core::modComManager.registerInterface("rtl_sdr_source", SOURCE_GAIN_IFACE_NAME("RTL-SDR"), gainInterfaceHandler, this);
     }
 
     ~RTLSDRSourceModule() {
         stop(this);
+        core::modComManager.unregisterInterface(SOURCE_GAIN_IFACE_NAME("RTL-SDR"));
         sigpath::sourceManager.unregisterSource("RTL-SDR");
     }
 
@@ -540,6 +545,40 @@ private:
             _this->stream.writeBuf[i].im = ((float)buf[(i * 2) + 1] - 127.4) / 128.0f;
         }
         if (!_this->stream.swap(sampCount)) { return; }
+    }
+
+    // Lets other modules (e.g. frequency manager bookmarks) read/set the gain in dB
+    static void gainInterfaceHandler(int code, void* in, void* out, void* ctx) {
+        RTLSDRSourceModule* _this = (RTLSDRSourceModule*)ctx;
+        if (code == SOURCE_GAIN_IFACE_CMD_GET_GAIN_DB && out) {
+            float* gainDb = (float*)out;
+            if (_this->tunerAgc || _this->gainList.empty()) { *gainDb = -1.0f; }
+            else { *gainDb = (float)_this->gainList[_this->gainId] / 10.0f; }
+        }
+        else if (code == SOURCE_GAIN_IFACE_CMD_SET_GAIN_DB && in) {
+            if (_this->gainList.empty()) { return; }
+            int target = (int)roundf(*(const float*)in * 10.0f);
+
+            // Snap to the nearest gain step supported by the tuner
+            int best = 0;
+            for (int i = 1; i < (int)_this->gainList.size(); i++) {
+                if (abs(_this->gainList[i] - target) < abs(_this->gainList[best] - target)) { best = i; }
+            }
+            _this->gainId = best;
+            _this->tunerAgc = false;
+            _this->updateGainTxt();
+
+            if (_this->running) {
+                rtlsdr_set_tuner_gain_mode(_this->openDev, 1);
+                rtlsdr_set_tuner_gain(_this->openDev, _this->gainList[_this->gainId]);
+            }
+            if (_this->selectedDevName != "") {
+                config.acquire();
+                config.conf["devices"][_this->selectedDevName]["gain"] = _this->gainId;
+                config.conf["devices"][_this->selectedDevName]["tunerAgc"] = false;
+                config.release(true);
+            }
+        }
     }
 
     void updateGainTxt() {
