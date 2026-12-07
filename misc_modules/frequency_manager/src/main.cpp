@@ -7,6 +7,7 @@
 #include <thread>
 #include <radio_interface.h>
 #include <signal_path/signal_path.h>
+#include <signal_path/source_gain_interface.h>
 #include <vector>
 #include <gui/tuner.h>
 #include <gui/file_dialogs.h>
@@ -27,6 +28,7 @@ struct FrequencyBookmark {
     double bandwidth;
     int mode;
     bool selected;
+    float gain = -1.0f; // RF gain in dB to apply with this bookmark; negative = don't change the gain
 };
 
 struct WaterfallBookmark {
@@ -121,6 +123,41 @@ private:
             }
             tuner::tune(tuner::TUNER_MODE_NORMAL, vfoName, bm.frequency);
         }
+        applyBookmarkGain(bm);
+    }
+
+    static std::string getSelectedSourceName() {
+        std::string sourceName = "";
+        core::configManager.acquire();
+        if (core::configManager.conf.contains("source") && core::configManager.conf["source"].is_string()) {
+            sourceName = core::configManager.conf["source"];
+        }
+        core::configManager.release();
+        return sourceName;
+    }
+
+    // Set the source gain stored in the bookmark, if any, and if the selected source supports it
+    static void applyBookmarkGain(const FrequencyBookmark& bm) {
+        if (bm.gain < 0.0f) { return; }
+        std::string iface = SOURCE_GAIN_IFACE_NAME(getSelectedSourceName());
+        if (!core::modComManager.interfaceExists(iface)) { return; }
+        float gain = bm.gain;
+        core::modComManager.callInterface(iface, SOURCE_GAIN_IFACE_CMD_SET_GAIN_DB, &gain, NULL);
+    }
+
+    // Current gain (dB) of the selected source, or negative if unknown/automatic
+    static float getSourceGain() {
+        std::string iface = SOURCE_GAIN_IFACE_NAME(getSelectedSourceName());
+        float gain = -1.0f;
+        if (core::modComManager.interfaceExists(iface)) {
+            core::modComManager.callInterface(iface, SOURCE_GAIN_IFACE_CMD_GET_GAIN_DB, NULL, &gain);
+        }
+        return gain;
+    }
+
+    static float readBookmarkGain(const json& bm) {
+        if (bm.contains("gain") && bm["gain"].is_number()) { return bm["gain"]; }
+        return -1.0f;
     }
 
     bool bookmarkEditDialog() {
@@ -166,6 +203,32 @@ private:
             ImGui::SetNextItemWidth(200);
 
             ImGui::Combo(("##freq_manager_edit_mode" + name).c_str(), &editedBookmark.mode, demodModeListTxt);
+
+            ImGui::TableNextRow();
+            ImGui::TableSetColumnIndex(0);
+            ImGui::LeftLabel("Gain");
+            ImGui::TableSetColumnIndex(1);
+            bool storeGain = (editedBookmark.gain >= 0.0f);
+            if (ImGui::Checkbox(("##freq_manager_edit_gain_en" + name).c_str(), &storeGain)) {
+                if (storeGain) {
+                    float cur = getSourceGain();
+                    editedBookmark.gain = (cur >= 0.0f) ? cur : 20.0f;
+                }
+                else {
+                    editedBookmark.gain = -1.0f;
+                }
+            }
+            if (storeGain) {
+                ImGui::SameLine();
+                ImGui::SetNextItemWidth(200 - ImGui::GetFrameHeightWithSpacing());
+                if (ImGui::SliderFloat(("##freq_manager_edit_gain" + name).c_str(), &editedBookmark.gain, 0.0f, 50.0f, "%.1f dB")) {
+                    if (editedBookmark.gain < 0.0f) { editedBookmark.gain = 0.0f; }
+                }
+            }
+            else {
+                ImGui::SameLine();
+                ImGui::TextUnformatted("(don't change)");
+            }
 
             ImGui::EndTable();
 
@@ -296,6 +359,7 @@ private:
                 wbm.bookmark.frequency = config.conf["lists"][listName]["bookmarks"][bookmarkName]["frequency"];
                 wbm.bookmark.bandwidth = config.conf["lists"][listName]["bookmarks"][bookmarkName]["bandwidth"];
                 wbm.bookmark.mode = config.conf["lists"][listName]["bookmarks"][bookmarkName]["mode"];
+                wbm.bookmark.gain = readBookmarkGain(config.conf["lists"][listName]["bookmarks"][bookmarkName]);
                 wbm.bookmark.selected = false;
                 waterfallBookmarks.push_back(wbm);
             }
@@ -328,6 +392,7 @@ private:
             fbm.frequency = bm["frequency"];
             fbm.bandwidth = bm["bandwidth"];
             fbm.mode = bm["mode"];
+            fbm.gain = readBookmarkGain(bm);
             fbm.selected = false;
             bookmarks[bmName] = fbm;
         }
@@ -341,6 +406,7 @@ private:
             config.conf["lists"][listName]["bookmarks"][bmName]["frequency"] = bm.frequency;
             config.conf["lists"][listName]["bookmarks"][bmName]["bandwidth"] = bm.bandwidth;
             config.conf["lists"][listName]["bookmarks"][bmName]["mode"] = bm.mode;
+            if (bm.gain >= 0.0f) { config.conf["lists"][listName]["bookmarks"][bmName]["gain"] = bm.gain; }
         }
         refreshWaterfallBookmarks(false);
         config.release(true);
@@ -440,6 +506,7 @@ private:
             }
 
             _this->editedBookmark.selected = false;
+            _this->editedBookmark.gain = -1.0f;
 
             _this->createOpen = true;
 
@@ -509,7 +576,12 @@ private:
                 }
 
                 ImGui::TableSetColumnIndex(1);
-                ImGui::Text("%s %s", utils::formatFreq(bm.frequency).c_str(), demodModeList[bm.mode]);
+                if (bm.gain >= 0.0f) {
+                    ImGui::Text("%s %s %.0fdB", utils::formatFreq(bm.frequency).c_str(), demodModeList[bm.mode], bm.gain);
+                }
+                else {
+                    ImGui::Text("%s %s", utils::formatFreq(bm.frequency).c_str(), demodModeList[bm.mode]);
+                }
                 ImVec2 max = ImGui::GetCursorPos();
             }
             ImGui::EndTable();
@@ -777,6 +849,7 @@ private:
             fbm.frequency = bm["frequency"];
             fbm.bandwidth = bm["bandwidth"];
             fbm.mode = bm["mode"];
+            fbm.gain = readBookmarkGain(bm);
             fbm.selected = false;
             bookmarks[_name] = fbm;
         }
